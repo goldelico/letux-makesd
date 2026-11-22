@@ -227,6 +227,12 @@ lx26h			-A mipsel -p 0 -dd Letux-X26H/$BOOT_VARIANT/MBR \
 
 retrode3		lx16e -r retrode3 -m $KERNEL_VARIANT-mips-retrode3 -f- -k $KERNEL_VARIANT-mips-retrode3 -d $KERNEL_VARIANT-mips-retrode3
 
+hiby-r1			-A mipsel -f fat16 -s 5 -I \
+			-x https://download.goldelico.com/letux-u-boot/HiBy-R1/$BOOT_VARIANT/r1.upt \
+			-b HiBy-R1/$BOOT_VARIANT \
+			-k $KERNEL_VARIANT-mips -d $KERNEL_VARIANT-mips \
+			letux -F ext3 -s 95 -k none -d none -m $KERNEL_VARIANT-mips
+
 #
 # i.MX6 boards
 # Udoo neo, Kobo Clara, Tolino Shine3
