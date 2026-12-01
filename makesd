@@ -19,6 +19,9 @@ EFI_CONFIG=false
 [ "$KERNEL_VARIANT" ] || KERNEL_VARIANT=stable
 [ "$ROOTFS_VARIANT" ] || ROOTFS_VARIANT=stable
 [ "$ARCHITECTURE" ] || ARCHITECTURE=-armhf
+DEV_EXPLICIT=${DEV+x}
+IMAGE_OUTPUT=
+IMAGE_LOOP=
 [ "$DEV" ] || DEV="$(cat ~/.makesd.conf 2>/dev/null)"
 [ "$DEV" ] || DEV=/dev/null	# no default set!
 CMDLINE="DEV=$DEV $0 $@"		# save how makesd was called
@@ -359,7 +362,7 @@ arm64-efi		-A arm64 efi-common \
 			lxde -k none -d none -m $KERNEL_VARIANT$ARCHITECTURE -s 100
 aarch64-efi		arm64-efi
 
-# kann man .iso erzeugen? Oder ist das eine Nachbearbeitung auf einem loop-device wie für die .tgz?
+# TODO: support bootable ISO9660/El Torito images
 
 # default system
 x86			-A i386 x86-efi
@@ -436,6 +439,7 @@ function useage()
 	cat <<END
 useage: [DEV=/dev/device] makesd [--dry --debug --help -- update] [partition1 [partition2 [partition3 [partition4]]]]"
 
+  -L[SIZE] FILE    - create disk image (default 4G; .img[.gz|.xz|.bz2|.zst])
   DEV=/dev/device - specify the raw device (not the partitions), e.g. /dev/sdc
                     alternatively echo to ~/.makesd.conf
   general options:
@@ -873,7 +877,7 @@ function fetch()
 			cat $_FILE
 		else
 			$DEBUG && echo "-- cp $_FILE $2 --" >&2
-			cp $_FILE $2 || rm "$2"
+			cp "$_FILE" "$2" || { rm -f "$2"; return 1; }
 		fi
 	elif tool wget
 	then # wget exists
@@ -883,17 +887,17 @@ function fetch()
 			wget -O - "$1"
 		else
 			$DEBUG && echo "-- wget -O - $1 >$2 --" >&2
-			wget -O - "$1" >"$2" || rm "$2"
+			wget -O - "$1" >"$2" || { rm -f "$2"; return 1; }
 		fi
 	elif tool curl
 	then # try curl
 		if [ "$2" = "-" ]
 		then # to stdout
 			$DEBUG && echo "-- curl $1 --" >&2
-			curl -L "$1"
+			curl -fL "$1"
 		else
 			$DEBUG && echo "-- curl $1 -o $2 --" >&2
-			curl -L "$1" -o "$2" || rm "$2"
+			curl -fL "$1" -o "$2" || { rm -f "$2"; return 1; }
 		fi
 	else
 		echo "error: can't fetch files (please install 'wget' or 'curl')" >&2
@@ -965,6 +969,80 @@ function disk_size {
 	# expr 1024 '*' $(sane_sfdisk -s "$DEV")	# total size in bytes - but why 1024? is this well defined?
 }
 
+# Image mode owns only its own loop device and temporary directory.
+function image_cleanup()
+{
+	local status=$? p
+	trap - EXIT
+	if [ -n "$IMAGE_LOOP" ]; then
+		for p in 1 2 3 4; do
+			if grep -q "^${IMAGE_LOOP}p${p} " /proc/mounts; then
+				umount "${IMAGE_LOOP}p${p}" || status=1
+			fi
+		done
+		if grep -q "^${IMAGE_LOOP}p[0-9]" /proc/mounts; then
+			echo "Loop device still mounted: $IMAGE_LOOP" >&2
+			status=1
+		else
+			losetup -d "$IMAGE_LOOP" || status=1
+		fi
+	fi
+	if [ "$status" = 0 ]; then
+		rm -rf -- "$IMAGE_WORK"
+	else
+		echo "Image build failed; temporary files: $IMAGE_WORK" >&2
+	fi
+	exit "$status"
+}
+
+function image_prepare()
+{
+	local p
+	[ -z "$DEV_EXPLICIT" ] || die "-L and DEV are mutually exclusive"
+	[ -z "$NOFORMAT$NOPARTITION" ] || die "-L requires partitioning and formatting"
+	[[ $IMAGE_SIZE =~ ^[1-9][0-9]*[MG]?$ ]] || die "invalid image size: $IMAGE_SIZE"
+	case "$IMAGE_OUTPUT" in
+		*.img) IMAGE_COMPRESS=cat;;
+		*.img.gz) IMAGE_COMPRESS=gzip;;
+		*.img.xz) IMAGE_COMPRESS=xz;;
+		*.img.bz2) IMAGE_COMPRESS=bzip2;;
+		*.img.zst) IMAGE_COMPRESS=zstd;;
+		*) die "unsupported image filename: $IMAGE_OUTPUT";;
+	esac
+	[ ! -e "$IMAGE_OUTPUT" ] && [ ! -L "$IMAGE_OUTPUT" ] || die "image already exists"
+	if $DRYRUN; then
+		echo "Would create $IMAGE_OUTPUT ($IMAGE_SIZE)" >&2
+		exit 0
+	fi
+	for p in losetup truncate mktemp mountpoint "$IMAGE_COMPRESS"; do
+		tool "$p" || die "image mode requires $p"
+	done
+	for p in 1 2 3 4; do
+		mountpoint -q "/media/P$p" && die "mount point /media/P$p is busy"
+		[ ! -d "/media/P$p" ] || [ -z "$(ls -A "/media/P$p")" ] || die "mount point /media/P$p is not empty"
+	done
+	IMAGE_WORK=$(mktemp -d -- "$(dirname -- "$IMAGE_OUTPUT")/.makesd-image.XXXXXXXX") || exit 1
+	trap image_cleanup EXIT
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
+	truncate -s "$IMAGE_SIZE" "$IMAGE_WORK/disk.img" || exit 1
+	IMAGE_LOOP=$(losetup --find --show --partscan "$IMAGE_WORK/disk.img") || exit 1
+	[[ $IMAGE_LOOP =~ ^/dev/loop[0-9]+$ ]] || die "unexpected loop device"
+	DEV=$IMAGE_LOOP
+}
+
+function image_finish()
+{
+	losetup -d "$IMAGE_LOOP" || exit 1
+	IMAGE_LOOP=
+	if [ "$IMAGE_COMPRESS" = cat ]; then
+		ln -- "$IMAGE_WORK/disk.img" "$IMAGE_OUTPUT" || exit 1
+	else
+		"$IMAGE_COMPRESS" -c "$IMAGE_WORK/disk.img" > "$IMAGE_WORK/output" || exit 1
+		ln -- "$IMAGE_WORK/output" "$IMAGE_OUTPUT" || exit 1
+	fi
+}
+
 ### here starts real processing ###
 
 for TOOL in sfdisk fdisk partprobe dd mkfs.vfat mke2fs fsck.vfat fsck.ext3 fsck wget bzip2 tar
@@ -995,6 +1073,14 @@ do
 				esac
 			done | sort
 			exit
+			;;
+		-L*)
+			[ -z "$IMAGE_OUTPUT" ] || die "duplicate -L"
+			IMAGE_SIZE=${1#-L}
+			IMAGE_SIZE=${IMAGE_SIZE:-4G}
+			shift
+			[ -n "$1" ] && [[ $1 != -* ]] || die "-L requires a filename"
+			IMAGE_OUTPUT=$1
 			;;
 		"-i" | "--no-format" )
 			NOFORMAT=yes
@@ -1048,6 +1134,10 @@ then
 fi
 
 partitions
+
+if [ -n "$IMAGE_OUTPUT" ]; then
+	image_prepare
+fi
 
 $DEBUG && echo "-- prepare $DEV --" >&2
 
@@ -1180,9 +1270,11 @@ if $DRYRUN && [ "$PARTTABLE" = gpt ]; then
 fi
 
 # make sure we are not mounted anywhere else
-umount ${DEV}*
-sleep 2
-umount ${DEV}*
+if [ -z "$IMAGE_LOOP" ]; then
+	umount ${DEV}*
+	sleep 2
+	umount ${DEV}*
+fi
 
 DEVP="DEVP undefined"
 totalsize
@@ -1315,7 +1407,7 @@ then
 	sfdisk_table >&2
 else
 	$DEBUG && sfdisk_table >&2
-	sfdisk_table | sane_sfdisk --force "$DEV" || exit
+	sfdisk_table | sane_sfdisk --force "$DEV" || exit 1
 	sleep 2
 	# this may try to remount!
 	[ -x /sbin/partprobe ] && /sbin/partprobe "$DEV"
@@ -1330,7 +1422,7 @@ $DEBUG && echo "-- format partitions --" >&2
 fi	# ! NOFORMAT
 
 DEVP=$DEV
-if [ -b "${DEV}p1" ]
+if [ -n "$IMAGE_LOOP" ] || [ -b "${DEV}p1" ]
 then
 	DEVP="${DEV}p"	# MMC card reader or loop device expects "p"artition suffix (hard coded into kernel)
 	$DEBUG && echo "-- suffix p added $DEV -> $PDEV --" >&2
@@ -1362,20 +1454,20 @@ do # format and mount partitions
 				echo making $(getparam $P FORMAT) partition $PNAME on ${DEVP}${P}
 				case "$(getparam $P FORMAT)" in
 					fat16 )
-						mkfs.vfat -F 16 -n "$PNAME" ${DEVP}${P} && fsck.vfat -a -y ${DEVP}${P}
+						mkfs.vfat -F 16 -n "$PNAME" ${DEVP}${P} && fsck.vfat -a -y ${DEVP}${P} || { [ -z "$IMAGE_LOOP" ] || exit 1; }
 						;;
 					esp )
 						mkfs.vfat -F 32 -n "$PNAME" "${DEVP}${P}" && fsck.vfat -a -y "${DEVP}${P}" || exit 1
 						;;
 					fat | fat32 )
-						mkfs.vfat -F 32 -n "$PNAME" ${DEVP}${P} && fsck.vfat -a -y ${DEVP}${P}
+						mkfs.vfat -F 32 -n "$PNAME" ${DEVP}${P} && fsck.vfat -a -y ${DEVP}${P} || { [ -z "$IMAGE_LOOP" ] || exit 1; }
 						;;
 					fat )	# let mkfs decide
-						mkfs.vfat -n "$PNAME" ${DEVP}${P} && fsck.vfat -a -y ${DEVP}${P}
+						mkfs.vfat -n "$PNAME" ${DEVP}${P} && fsck.vfat -a -y ${DEVP}${P} || { [ -z "$IMAGE_LOOP" ] || exit 1; }
 						;;
 				esac
 			fi
-			mount ${DEVP}${P} /media/P${P} || exit
+			mount ${DEVP}${P} /media/P${P} || exit 1
 			;;
 		ext* )
 			if ! [ "$NOFORMAT" ]
@@ -1384,30 +1476,30 @@ do # format and mount partitions
 				TUNE=$(getparam $P TUNE)
 				case "$(getparam $P FORMAT)" in
 				ext2 )
-					yes | mke2fs -t ext2 $UUID -L "${PNAME}" ${DEVP}${P} &&
-					fsck.ext2 -y ${DEVP}${P}
+					yes | mke2fs -t ext2 $UUID -L "${PNAME}" ${DEVP}${P} || { [ -z "$IMAGE_LOOP" ] || exit 1; }
+					fsck.ext2 -y ${DEVP}${P} || { [ -z "$IMAGE_LOOP" ] || exit 1; }
 					;;
 				ext3 )
-					yes | mke2fs -t ext3 $UUID -j -L "${PNAME}" ${DEVP}${P} &&
-					[ "$TUNE" ] && yes | tune2fs $TUNE ${DEVP}${P}
-					fsck.ext3 -y ${DEVP}${P}
+					yes | mke2fs -t ext3 $UUID -j -L "${PNAME}" ${DEVP}${P} || { [ -z "$IMAGE_LOOP" ] || exit 1; }
+					if [ "$TUNE" ]; then yes | tune2fs $TUNE ${DEVP}${P} || { [ -z "$IMAGE_LOOP" ] || exit 1; }; fi
+					fsck.ext3 -y ${DEVP}${P} || { [ -z "$IMAGE_LOOP" ] || exit 1; }
 					;;
 				ext4 )
-					yes | mke2fs -t ext4 $UUID -j -L "${PNAME}" ${DEVP}${P} &&
-					[ "$TUNE" ] && yes | tune2fs $TUNE ${DEVP}${P}
-					fsck.ext4 -y ${DEVP}${P}
+					yes | mke2fs -t ext4 $UUID -j -L "${PNAME}" ${DEVP}${P} || { [ -z "$IMAGE_LOOP" ] || exit 1; }
+					if [ "$TUNE" ]; then yes | tune2fs $TUNE ${DEVP}${P} || { [ -z "$IMAGE_LOOP" ] || exit 1; }; fi
+					fsck.ext4 -y ${DEVP}${P} || { [ -z "$IMAGE_LOOP" ] || exit 1; }
 					;;
 				ext4-32 )
-					yes | mke2fs -t ext4 -O ^64bit $UUID -j -L "${PNAME}" ${DEVP}${P} &&
-					[ "$TUNE" ] && yes | tune2fs $TUNE ${DEVP}${P}
-					fsck.ext4 -y ${DEVP}${P}
+					yes | mke2fs -t ext4 -O ^64bit $UUID -j -L "${PNAME}" ${DEVP}${P} || { [ -z "$IMAGE_LOOP" ] || exit 1; }
+					if [ "$TUNE" ]; then yes | tune2fs $TUNE ${DEVP}${P} || { [ -z "$IMAGE_LOOP" ] || exit 1; }; fi
+					fsck.ext4 -y ${DEVP}${P} || { [ -z "$IMAGE_LOOP" ] || exit 1; }
 					;;
 				esac
 			fi
-			mount ${DEVP}${P} /media/P${P} || exit
+			mount ${DEVP}${P} /media/P${P} || exit 1
 			;;
 		swap )
-			mkswap -L "$PNAME" ${DEVP}${P}
+			mkswap -L "$PNAME" ${DEVP}${P} || { [ -z "$IMAGE_LOOP" ] || exit 1; }
 			;;
 	esac
 done
@@ -1419,6 +1511,7 @@ $DEBUG && set >&2
 
 $DEBUG && echo "-- install --" >&2
 
+[ -z "$IMAGE_LOOP" ] || set -o pipefail
 KERNEL_VERSION=""
 
 $DEBUG && echo "-- process -dd --" >&2
@@ -1429,9 +1522,9 @@ then
 		if [ "$SECTOR" ]
 		then
 			echo "-- fetch $FILE to sector $SECTOR --" >&2
-			! $DRYRUN && fetch "$FILE" - | dd of=$DEV bs=512 seek=$SECTOR
+			! $DRYRUN && fetch "$FILE" - | dd of=$DEV bs=512 seek=$SECTOR || { $DRYRUN || [ -z "$IMAGE_LOOP" ] || exit 1; }
 		fi
-		done
+		done || exit 1
 fi
 
 for P in 1 2 3 4
@@ -1459,11 +1552,11 @@ then # a rootfs must be installed first so that we can overwrite by a kernel
 	# run in a subshell so that we can really redirect ouput
 	exists "$ROOTFS" || { echo "!! could not find $ROOTFS" >&2; exit 1; }
 	case "$ROOTFS" in
-	*.tgz | *.tar.gz ) ! $DRYRUN && fetch "$ROOTFS" - | ( cd "/media/P${P}" && tar xvzf - --numeric-owner ) ;;
-	*.tbz | *.tar.bz2 ) ! $DRYRUN && fetch "$ROOTFS" - | ( cd "/media/P${P}" && tar xvjf - --numeric-owner ) ;;
-	*.txz | *.tar.xz ) ! $DRYRUN && fetch "$ROOTFS" - | ( cd "/media/P${P}" && tar xvJf - --numeric-owner ) ;;
-	*.img.zip | *.zip ) echo "-- don't know how to unpack $ROOTFS --" >&2; exit ;;
-	* )	echo "-- don't know how to unpack $ROOTFS --" >&2; exit ;;
+	*.tgz | *.tar.gz ) ! $DRYRUN && fetch "$ROOTFS" - | ( cd "/media/P${P}" && tar xvzf - --numeric-owner ) || { $DRYRUN || [ -z "$IMAGE_LOOP" ] || exit 1; }; ;;
+	*.tbz | *.tar.bz2 ) ! $DRYRUN && fetch "$ROOTFS" - | ( cd "/media/P${P}" && tar xvjf - --numeric-owner ) || { $DRYRUN || [ -z "$IMAGE_LOOP" ] || exit 1; }; ;;
+	*.txz | *.tar.xz ) ! $DRYRUN && fetch "$ROOTFS" - | ( cd "/media/P${P}" && tar xvJf - --numeric-owner ) || { $DRYRUN || [ -z "$IMAGE_LOOP" ] || exit 1; }; ;;
+	*.img.zip | *.zip ) echo "-- don't know how to unpack $ROOTFS --" >&2; exit 1 ;;
+	* )	echo "-- don't know how to unpack $ROOTFS --" >&2; exit 1 ;;
 	esac
 	DEBIAN=$(cat /media/P${P}/etc/debian_version 2>/dev/null)
 	case "$DEBIAN" in
@@ -1494,7 +1587,7 @@ BOOTDIR="/media/P${P}/$(getparam "$P" BOOTDIR)/"
 if [ "$BOOT" != none ]
 then
 	echo "-- fetch boot loader to $BOOTDIR --" >&2
-	mkdir -p "$BOOTDIR" || exit
+	mkdir -p "$BOOTDIR" || exit 1
 	#
 	# loading some files may fail since they do not exist for the chosen variant - but we ignore
 	#
@@ -1522,9 +1615,9 @@ then
 	do
 		if exists "$DIR"
 		then
-			! $DRYRUN && fetch "$DIR" "$DEST" || break
+			! $DRYRUN && fetch "$DIR" "$DEST" || { [ -z "$IMAGE_LOOP" ] && break; exit 1; }
 		fi
-	done
+	done || exit 1
 
 	! $DRYRUN && { echo "$CMDLINE"; date; partitions; } >"$BOOTDIR/makesd.info"	# so that we can easily find out for which device this is formatted, when and how
 fi
@@ -1537,7 +1630,7 @@ then
 	mkdir -p "$KERNELDIR"
 	KDEST="$KERNELDIR/$(basename "$KERNEL")"
 	exists "$KERNEL" || { echo "could not find $KERNEL" >&2; exit 1; }
-	! $DRYRUN && fetch "$KERNEL" "$KDEST"
+	! $DRYRUN && fetch "$KERNEL" "$KDEST" || { $DRYRUN || [ -z "$IMAGE_LOOP" ] || exit 1; }
 	BOOTARGS="$(dirname "$KERNEL")/bootargs.scr"
 	! $DRYRUN && exists "$BOOTARGS" && fetch "$BOOTARGS" "$KERNELDIR/bootargs.scr"
 	KERNEL_VERSION=$(file "$KDEST")
@@ -1552,7 +1645,7 @@ then
 	echo "-- fetch device trees $DT to $DTDIR --" >&2
 	mkdir -p "$DTDIR"
 	exists "$DT" || { echo "could not find $DT" >&2; exit 1; }
-	! $DRYRUN && fetch "$DT" - | ( cd "$DTDIR" && tar xvjf - --no-same-owner)
+	! $DRYRUN && fetch "$DT" - | ( cd "$DTDIR" && tar xvjf - --no-same-owner) || { $DRYRUN || [ -z "$IMAGE_LOOP" ] || exit 1; }
 fi
 
 MODULES=$(getparam "$P" MODULES)
@@ -1560,7 +1653,7 @@ if [ "$MODULES" != none ]
 then
 	echo "-- fetch modules $MODULES to /media/P${P} --" >&2
 	exists "$MODULES" || { echo "could not find $MODULES" >&2; exit 1; }
-	! $DRYRUN && fetch "$MODULES" - | (cd "/media/P${P}/" && tar xvzf - --numeric-owner --keep-directory-symlink)
+	! $DRYRUN && fetch "$MODULES" - | (cd "/media/P${P}/" && tar xvzf - --numeric-owner --keep-directory-symlink) || { $DRYRUN || [ -z "$IMAGE_LOOP" ] || exit 1; }
 
 # this is a hack because the modules tar may have wrong user permissions for ./ and ./usr etc...
 
@@ -1571,7 +1664,7 @@ then
 	then # run depmod on the installed root for the last kernel we have installed
 		KERNEL_VERSION=$(ls -1 /media/P${P}//lib/modules/)	# file uImage may truncate
 		echo "-- run depmod $KERNEL_VERSION --" >&2
-		depmod -b "/media/P${P}/" "$KERNEL_VERSION"
+		depmod -b "/media/P${P}/" "$KERNEL_VERSION" || { [ -z "$IMAGE_LOOP" ] || exit 1; }
 	fi
 fi
 
@@ -1582,7 +1675,7 @@ if [ "$CONFIG" != none ]
 then
 	$DEBUG && echo "-- fetch config patches $CONFIG to /media/P${P} --" >&2
 	exists "$CONFIG" || { echo "could not find $CONFIG" >&2; exit 1; }
-	! $DRYRUN && fetch "$CONFIG" - | (cd "/media/P${P}/" && tar xvzf - --numeric-owner)
+	! $DRYRUN && fetch "$CONFIG" - | (cd "/media/P${P}/" && tar xvzf - --numeric-owner) || { $DRYRUN || [ -z "$IMAGE_LOOP" ] || exit 1; }
 fi
 
 XLIST="$(getparam $P XLIST)"
@@ -1596,26 +1689,28 @@ do
 	echo "-- fetch file(s) $URL to /media/P${P}/$DIRFILE --" >&2
 
 # FIXME: error if none did match
+	XOK=false
 	for SUFFIX in .tgz .tbz ''
 	do
 		FILE="$URL$SUFFIX"
 		exists "$FILE" || continue
 		case "$FILE" in
-			*.tgz ) ! $DRYRUN && fetch "$FILE" - | (mkdir -p "/media/P${P}/$DIRFILE" && cd "/media/P${P}/$DIRFILE" && tar xvzf - --numeric-owner) && break;;	# try to unpack into directory
-			*.tbz ) ! $DRYRUN && fetch "$FILE" - | (mkdir -p "/media/P${P}/$DIRFILE" && cd "/media/P${P}/$DIRFILE" && tar xvjf - --numeric-owner) && break;;	# try to unpack into directory
-			*.txz ) ! $DRYRUN && fetch "$FILE" - | (mkdir -p "/media/P${P}/$DIRFILE" && cd "/media/P${P}/$DIRFILE" && tar xvJf - --numeric-owner) && break;;	# try to unpack into directory
-			*.img.zip | *.zip ) echo "-- don't know how to unpack $FILE --" >&2; exit ;;
+			*.tgz ) ! $DRYRUN && fetch "$FILE" - | (mkdir -p "/media/P${P}/$DIRFILE" && cd "/media/P${P}/$DIRFILE" && tar xvzf - --numeric-owner) && { XOK=true; break; };;	# try to unpack into directory
+			*.tbz ) ! $DRYRUN && fetch "$FILE" - | (mkdir -p "/media/P${P}/$DIRFILE" && cd "/media/P${P}/$DIRFILE" && tar xvjf - --numeric-owner) && { XOK=true; break; };;	# try to unpack into directory
+			*.txz ) ! $DRYRUN && fetch "$FILE" - | (mkdir -p "/media/P${P}/$DIRFILE" && cd "/media/P${P}/$DIRFILE" && tar xvJf - --numeric-owner) && { XOK=true; break; };;	# try to unpack into directory
+			*.img.zip | *.zip ) echo "-- don't know how to unpack $FILE --" >&2; exit 1 ;;
 			* )
 				# if DIRFILE ends in / use basename of url
 				# if not, use as qualified file name
 				case "$DIRFILE" in
-					*/ )	! $DRYRUN && mkdir -p "/media/P${P}/$DIRFILE" && fetch "$FILE" "/media/P${P}/$DIRFILE$(basename "$FILE")" && break;; # load single file
-					* )	! $DRYRUN && mkdir -p "$(dirname "/media/P${P}/$DIRFILE")" && fetch "$FILE" "/media/P${P}/$DIRFILE" && break;; # load plain file (with rename)
+					*/ )	! $DRYRUN && mkdir -p "/media/P${P}/$DIRFILE" && fetch "$FILE" "/media/P${P}/$DIRFILE$(basename "$FILE")" && { XOK=true; break; };; # load single file
+					* )	! $DRYRUN && mkdir -p "$(dirname "/media/P${P}/$DIRFILE")" && fetch "$FILE" "/media/P${P}/$DIRFILE" && { XOK=true; break; };; # load plain file (with rename)
 				esac
 			;;
 		esac
 	done
-done
+	$XOK || $DRYRUN || [ -z "$IMAGE_LOOP" ] || exit 1
+done || exit 1
 
 INFO="$(getparam $P INFO)"
 if [ "$INFO" ]
@@ -1675,7 +1770,7 @@ fi
 
 $DEBUG && echo "-- sync --" >&2
 
-sync
+sync || exit 1
 
 if [ "$DEV" ]
 then
@@ -1687,7 +1782,13 @@ then
 		sync
 		[ -r "/media/P${P}/u-boot.img" ] && file "/media/P${P}/u-boot.img"
 		[ -r "/media/P${P}/uImage" ] && file "/media/P${P}/uImage"
-		umount ${DEVP}${P} 2>/dev/null
+		if [ -n "$IMAGE_LOOP" ]; then
+			if mountpoint -q "/media/P${P}"; then
+				umount "${DEVP}${P}" || exit 1
+			fi
+		else
+			umount ${DEVP}${P} 2>/dev/null
+		fi
 		[ -d "/media/P${P}" ] && rmdir "/media/P${P}"
 	done
 	echo "-- fsck --" >&2
@@ -1695,9 +1796,16 @@ then
 	do
 		if [ -b "${DEVP}${P}" ]
 		then
-			echo "${DEVP}${P}" = $(fsck -T -a -f "${DEVP}${P}")
+			if [ -n "$IMAGE_LOOP" ]; then
+				[ "$(getparam "$P" FORMAT)" = swap ] && continue
+				fsck -T -a -f "${DEVP}${P}"
+				[ $? -le 1 ] || die "fsck failed on ${DEVP}${P}"
+			else
+				echo "${DEVP}${P}" = $(fsck -T -a -f "${DEVP}${P}")
+			fi
 		fi
 	done
 fi
 
+[ -z "$IMAGE_LOOP" ] || image_finish
 echo "-- done --" >&2
