@@ -439,7 +439,8 @@ function useage()
 	cat <<END
 useage: [DEV=/dev/device] makesd [--dry --debug --help -- update] [partition1 [partition2 [partition3 [partition4]]]]"
 
-  -L[SIZE] FILE    - create disk image (default 4G; .img[.gz|.xz|.bz2|.zst])
+  -L[SIZE] FILE    - create disk image (default 4G)
+                    .img is uncompressed; .img.gz/.xz/.bz2/.zst compress
   DEV=/dev/device - specify the raw device (not the partitions), e.g. /dev/sdc
                     alternatively echo to ~/.makesd.conf
   general options:
@@ -1025,21 +1026,27 @@ function image_prepare()
 	trap image_cleanup EXIT
 	trap 'exit 130' INT
 	trap 'exit 143' TERM
+	echo "-- setting up loop device for $IMAGE_OUTPUT ($IMAGE_SIZE) --" >&2
 	truncate -s "$IMAGE_SIZE" "$IMAGE_WORK/disk.img" || exit 1
 	IMAGE_LOOP=$(losetup --find --show --partscan "$IMAGE_WORK/disk.img") || exit 1
 	[[ $IMAGE_LOOP =~ ^/dev/loop[0-9]+$ ]] || die "unexpected loop device"
 	DEV=$IMAGE_LOOP
+	echo "-- using loop device $IMAGE_LOOP --" >&2
 }
 
 function image_finish()
 {
+	echo "-- releasing loop device $IMAGE_LOOP --" >&2
 	losetup -d "$IMAGE_LOOP" || exit 1
 	IMAGE_LOOP=
 	if [ "$IMAGE_COMPRESS" = cat ]; then
 		ln -- "$IMAGE_WORK/disk.img" "$IMAGE_OUTPUT" || exit 1
+		echo "-- created uncompressed image $IMAGE_OUTPUT --" >&2
 	else
+		echo "-- compressing into $IMAGE_OUTPUT --" >&2
 		"$IMAGE_COMPRESS" -c "$IMAGE_WORK/disk.img" > "$IMAGE_WORK/output" || exit 1
 		ln -- "$IMAGE_WORK/output" "$IMAGE_OUTPUT" || exit 1
+		echo "-- compressed $IMAGE_OUTPUT --" >&2
 	fi
 }
 
