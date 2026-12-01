@@ -348,12 +348,16 @@ x86-efi-legacy		-p 0 -dd X86/$BOOT_VARIANT/mbr.bin \
 			-k https://download.goldelico.com/letux-kernel/$KERNEL_VARIANT$ARCHITECTURE/vmlinuz -d none \
 			lxde -k none -d none -m $KERNEL_VARIANT$ARCHITECTURE -s 95
 
-# The boot archive must contain both removable-media EFI loaders.
-# Both loaders must read /efi/debian/grub.cfg (or /boot/grub/grub.cfg).
-x86-efi			-g gpt -E -f esp -s 512M -I \
-			-x https://download.goldelico.com/letux-u-boot/X86/$BOOT_VARIANT/x86-boot.tgz \
+# Shared EFI removable-media layout; firmware supplies ACPI or DT.
+efi-common		-g gpt -E -f esp -s 512M -I \
+			-x https://download.goldelico.com/letux-u-boot/EFI/$BOOT_VARIANT/efi-boot.tgz
+x86-efi			efi-common \
 			-k https://download.goldelico.com/letux-kernel/$KERNEL_VARIANT$ARCHITECTURE/vmlinuz -d none \
 			lxde -k none -d none -m $KERNEL_VARIANT$ARCHITECTURE -s 100
+arm64-efi		-A arm64 efi-common \
+			-k https://download.goldelico.com/letux-kernel/$KERNEL_VARIANT$ARCHITECTURE/Image -d none \
+			lxde -k none -d none -m $KERNEL_VARIANT$ARCHITECTURE -s 100
+aarch64-efi		arm64-efi
 
 # kann man .iso erzeugen? Oder ist das eine Nachbearbeitung auf einem loop-device wie für die .tgz?
 
@@ -1633,25 +1637,31 @@ done	# loop over partitions
 if $EFI_CONFIG && ! $DRYRUN; then
 	ESP=/media/P1
 	ROOT=/media/P2
-	[ -s "$ESP/EFI/BOOT/BOOTIA32.EFI" ] && [ -s "$ESP/EFI/BOOT/BOOTX64.EFI" ] || die "EFI archive must contain both fallback loaders"
-	[ -s "$ESP/vmlinuz" ] || die "missing EFI kernel"
+	case "$ARCHITECTURE" in
+	-i386|-amd64) LOADERS="BOOTIA32.EFI BOOTX64.EFI"; EFI_KERNEL=vmlinuz ;;
+	-arm64) LOADERS="BOOTAA64.EFI"; EFI_KERNEL=Image ;;
+	*) die "unsupported EFI architecture $ARCHITECTURE" ;;
+	esac
+	for LOADER in $LOADERS; do
+		[ -s "$ESP/EFI/BOOT/$LOADER" ] || die "missing EFI loader $LOADER"
+	done
+	[ -s "$ESP/$EFI_KERNEL" ] || die "missing EFI kernel $EFI_KERNEL"
 	ROOTID=$(blkid -s PARTUUID -o value "${DEVP}2") || die "cannot read root PARTUUID"
 	BOOTID=$(blkid -s UUID -o value "${DEVP}1") || die "cannot read ESP UUID"
 	[[ $ROOTID =~ ^[0-9a-fA-F-]+$ && $BOOTID =~ ^[0-9a-fA-F-]+$ ]] || die "invalid partition identifiers"
-	mkdir -p "$ESP/efi/debian" "$ESP/boot/grub" || exit 1
-	cat > "$ESP/efi/debian/grub.cfg" <<EOF
+	mkdir -p "$ESP/boot/grub" || exit 1
+	cat > "$ESP/boot/grub/grub.cfg" <<EOF
 search --no-floppy --fs-uuid --set=root $BOOTID
 set default=0
 set timeout=3
 menuentry 'LetuxOS' {
-    linux /vmlinuz root=PARTUUID=$ROOTID rw rootwait
+    linux /$EFI_KERNEL root=PARTUUID=$ROOTID rw rootwait
 }
 menuentry 'LetuxOS (safe graphics)' {
-    linux /vmlinuz root=PARTUUID=$ROOTID rw rootwait nomodeset
+    linux /$EFI_KERNEL root=PARTUUID=$ROOTID rw rootwait nomodeset
 }
 EOF
 	[ $? = 0 ] || exit 1
-	cp "$ESP/efi/debian/grub.cfg" "$ESP/boot/grub/grub.cfg" || exit 1
 	[ -d "$ROOT/etc" ] || die "missing rootfs /etc"
 	# Preserve unrelated fstab entries; replace only root and ESP mounts.
 	[ -e "$ROOT/etc/fstab" ] || touch "$ROOT/etc/fstab" || exit 1
