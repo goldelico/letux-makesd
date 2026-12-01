@@ -1435,6 +1435,48 @@ then
 	$DEBUG && echo "-- suffix p added $DEV -> $PDEV --" >&2
 fi
 
+# Compare the on-disk partition table with the kernel's view before mkfs.
+# In particular, a kernel without EFI_PARTITION may expose the protective
+# MBR as a single partition starting at sector 1.
+function verify_partition_geometry()
+{
+	local table sector factor p node entry start size actual_start actual_size timeout sys
+	local geometry='start=[[:space:]]*([0-9]+),[[:space:]]*size=[[:space:]]*([0-9]+),'
+	table=$(LC_ALL=C LANGUAGE=C sfdisk -d "$DEV") || die "cannot read partition table on $DEV"
+	sector=$(cat "/sys/class/block/${DEV##*/}/queue/logical_block_size") || die "cannot read logical sector size of $DEV"
+	[[ $sector =~ ^[0-9]+$ ]] && [ "$sector" -ge 512 ] && [ $((sector % 512)) -eq 0 ] || die "invalid logical sector size: $sector"
+	factor=$((sector / 512))
+	for p in 1 2 3 4; do
+		[ "$(getparam "$p" FORMAT)" != none ] || continue
+		node="${DEVP}${p}"
+		entry=$(printf '%s\n' "$table" | awk -v node="$node" '$1 == node && $2 == ":" {print; next} index($0, node ":") == 1 {print}')
+		[[ $entry =~ $geometry ]] || die "cannot read partition geometry for $node"
+		start=$((10#${BASH_REMATCH[1]} * factor))
+		size=$((10#${BASH_REMATCH[2]} * factor))
+		[ "$size" -gt 0 ] || die "empty partition $node"
+		sys="/sys/class/block/${node##*/}"
+		timeout=10
+		while [ ! -b "$node" ] || [ ! -r "$sys/start" ] || [ ! -r "$sys/size" ]; do
+			[ "$timeout" -gt 0 ] || die "partition $node not available; aborting before formatting"
+			sleep 1
+			timeout=$((timeout - 1))
+		done
+		actual_start=$(cat "$sys/start") && actual_size=$(cat "$sys/size") || die "cannot read kernel geometry for $node"
+		if [ "$start" != "$actual_start" ] || [ "$size" != "$actual_size" ]; then
+			echo "error: partition geometry mismatch for $node (512-byte sectors)" >&2
+			echo "  Expected: start=$start size=$size" >&2
+			echo "  Actual:   start=$actual_start size=$actual_size" >&2
+			[ "$PARTTABLE" != gpt ] || echo "Check kernel GPT support (CONFIG_EFI_PARTITION)." >&2
+			die "aborting before formatting any partition"
+		fi
+	done
+}
+
+if ! $DRYRUN && [ -z "$NOFORMAT$NOPARTITION" ]; then
+	echo "-- verifying partition geometry --" >&2
+	verify_partition_geometry
+fi
+
 FATNUM=""
 EXTNUM=""
 SWAPNUM=""
