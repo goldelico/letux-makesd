@@ -12,6 +12,8 @@
 
 DEBUG=false
 DRYRUN=false
+PARTTABLE=mbr
+EFI_CONFIG=false
 
 [ "$BOOT_VARIANT" ] || BOOT_VARIANT=stable
 [ "$KERNEL_VARIANT" ] || KERNEL_VARIANT=stable
@@ -339,18 +341,27 @@ x86-syslinux		-p 0 -dd X86/$BOOT_VARIANT/mbr.bin \
 			-x https://download.goldelico.com/letux-u-boot/X86/$BOOT_VARIANT/syslinux.cfg \
 			-k https://download.goldelico.com/letux-kernel/$KERNEL_VARIANT$ARCHITECTURE/vmlinuz -d none \
 			lxde -k none -d none -m $KERNEL_VARIANT$ARCHITECTURE -s 95
-x86-efi			-p 0 -dd X86/$BOOT_VARIANT/mbr.bin \
+x86-efi-legacy		-p 0 -dd X86/$BOOT_VARIANT/mbr.bin \
 			-p 2 -f fat -s 5 -I \
 			-x https://download.goldelico.com/letux-u-boot/X86/$BOOT_VARIANT/x86-boot.tgz \
 			-xefi/debian/grub.cfg https://download.goldelico.com/letux-u-boot/X86/$BOOT_VARIANT/grub.cfg \
 			-k https://download.goldelico.com/letux-kernel/$KERNEL_VARIANT$ARCHITECTURE/vmlinuz -d none \
 			lxde -k none -d none -m $KERNEL_VARIANT$ARCHITECTURE -s 95
 
+# The boot archive must contain both removable-media EFI loaders.
+# Both loaders must read /efi/debian/grub.cfg (or /boot/grub/grub.cfg).
+x86-efi			-g gpt -E -f esp -s 512M -I \
+			-x https://download.goldelico.com/letux-u-boot/X86/$BOOT_VARIANT/x86-boot.tgz \
+			-k https://download.goldelico.com/letux-kernel/$KERNEL_VARIANT$ARCHITECTURE/vmlinuz -d none \
+			lxde -k none -d none -m $KERNEL_VARIANT$ARCHITECTURE -s 100
+
 # kann man .iso erzeugen? Oder ist das eine Nachbearbeitung auf einem loop-device wie für die .tgz?
 
 # default system
 x86			-A i386 x86-efi
 amd64			-A amd64 x86-efi
+x86-legacy		-A i386 x86-efi-legacy
+amd64-legacy		-A amd64 x86-efi-legacy
 
 #
 # ARM Cortex A5
@@ -435,6 +446,9 @@ useage: [DEV=/dev/device] makesd [--dry --debug --help -- update] [partition1 [p
 
   partition:
     format (starts next partition):
+    -g mbr|gpt	select partition table (default mbr)
+    -E			configure EFI boot from partition 1 and rootfs on partition 2
+    -f esp		start FAT32 EFI System Partition (GPT)
     -f fat		start next fat partition with name boot
     -f fat32		start next fat partition with name boot
     -f fat16		start next fat16 partition with name boot
@@ -446,8 +460,8 @@ useage: [DEV=/dev/device] makesd [--dry --debug --help -- update] [partition1 [p
     -f[0-4]		switch to partition
     -f-			go back one partition
     -j			turn off journaling
-    -s size		define relative size of current partition (do not specify a % suffix or other units!)
-    -F format		switch partion format (fat, fat16, fat32, ext2, ext3, ext4, ext4-32, swap)
+    -s size		define relative size (no % suffix), or absolute size in GPT mode (e.g. 512M)
+    -F format		switch partion format (esp, fat, fat16, fat32, ext2, ext3, ext4, ext4-32, swap)
 			note that another -f will increment by 1
     -n name		define name of current partition
     -U uuid		define UUID of current partition
@@ -552,6 +566,12 @@ function getparam()
 DDLIST=""
 XLIST=""
 
+function die()
+{
+	echo "error: $*" >&2
+	exit 1
+}
+
 function process()
 { # $1 .. $n
 	echo "$@" >>.makesd.log
@@ -585,7 +605,7 @@ function process()
 				none )
 					: skip
 					;;
-				fat | fat16 | fat32 )
+				esp | fat | fat16 | fat32 )
 					setparam $NP NAME "boot$FATNUM"	# define default
 					FATNUM=$(expr "${FATNUM:=1}" + 1)	# first has no suffix, second gets suffix "2"
 					;;
@@ -627,6 +647,11 @@ function process()
 				fi
 				setparam $NP TUNE "$TUNE"
 				;;
+			-g )
+				shift
+				case "$1" in mbr|gpt) PARTTABLE="$1";; *) die "unknown partition table: $1";; esac
+				;;
+			-E ) EFI_CONFIG=true;;
 			-s ) # define relative size (typically in %)
 # FIXME: there should be a mechanism to define minimum or maximum size in kMG Bytes
 				shift
@@ -643,7 +668,7 @@ function process()
 			-F ) # define partition type
 				shift
 				case "$1" in
-				fat | fat16 | fat32 | ext2 | ext3 | ext4 | ext4-32 | swap )
+				esp | fat | fat16 | fat32 | ext2 | ext3 | ext4 | ext4-32 | swap )
 					setparam $NP FORMAT "$1"
 					$DEBUG && echo "switched partition $NP to $1" >&2
 					;;
@@ -900,7 +925,7 @@ function partitions()
 		MODULES="$(getparam "$P" MODULES)"
 		CONFIG="$(getparam "$P" CONFIG)"
 		PNAME="$(getparam "$P" NAME)"
-		echo "$P: $FORMAT $TUNE p:$PS s:$SIZE% n:$PNAME b:$BOOTDIR+$BOOT k:$KERNELDIR+$KERNEL dt:$DTDIR+$DT r:$ROOTFS m:$MODULES c:$CONFIG"
+		echo "$P: $FORMAT $TUNE p:$PS s:$SIZE n:$PNAME b:$BOOTDIR+$BOOT k:$KERNELDIR+$KERNEL dt:$DTDIR+$DT r:$ROOTFS m:$MODULES c:$CONFIG"
 		XLIST="$(getparam "$P" XLIST)"
 		[ "$XLIST" ] && echo "$P: x:$(echo $XLIST)"
 	done
@@ -1061,9 +1086,11 @@ do
 			## check if this is the last or only followed by "none"
 			## i.e. there can't be "holes" in the partition numbers
 			;; # skip
-		fat* | ext* | swap )
+		esp | fat* | ext* | swap )
 			! $DRYRUN && mkdir -p /media/P${P}
-			TOTALSIZE=$(expr "$TOTALSIZE" + "$(getparam $P SIZE)")	# sum up
+			if [ "$PARTTABLE" = mbr ]; then
+				TOTALSIZE=$(expr "$TOTALSIZE" + "$(getparam $P SIZE)")
+			fi	# sum up
 			;;
 		* )
 			echo "error: invalid partition type '$(getparam $P FORMAT)' for partition $P" >&2
@@ -1072,6 +1099,81 @@ do
 	esac
 done
 }
+
+# GPT uses logical sectors, unlike the historical 512-byte MBR layout.
+# Absolute sizes are allocated first; relative sizes share the remaining space.
+function gpt_table()
+{
+	local sector bytes align free weight=0 fixed=0 p fmt size n unit count start=0 hole=false
+	local -a sizes weights types
+	sector=$(blockdev --getss "$DEV") || return 1
+	bytes=$(blockdev --getsize64 "$DEV") || return 1
+	[[ $sector =~ ^(512|4096)$ && $bytes =~ ^[0-9]+$ ]] || return 1
+	align=$((1048576 / sector))
+	free=$((bytes / 1048576 - 2))
+	for p in 1 2 3 4; do
+		fmt=$(getparam "$p" FORMAT)
+		if [ "$fmt" = none ]; then hole=true; continue; fi
+		$hole && return 1
+		[ -z "$(getparam "$p" PSTART)" ] || return 1
+		case "$fmt" in
+			esp) types[$p]=C12A7328-F81F-11D2-BA4B-00A0C93EC93B;;
+			fat*|ext*) types[$p]=0FC63DAF-8483-4772-8E79-3D69D8477DE4;;
+			swap) types[$p]=0657FD6D-A4AB-43C4-84E5-0933C84B4F4F;;
+			*) return 1;;
+		esac
+		size=$(getparam "$p" SIZE)
+		[[ $size =~ ^([1-9][0-9]{0,8})([MG]?)$ ]] || return 1
+		n=${BASH_REMATCH[1]}; unit=${BASH_REMATCH[2]}
+		case "$unit" in
+			G) n=$((n * 1024)); sizes[$p]=$n; fixed=$((fixed+n));;
+			M) sizes[$p]=$n; fixed=$((fixed+n));;
+			'') weights[$p]=$n; weight=$((weight+n));;
+		esac
+	done
+	free=$((free-fixed))
+	[ "$free" -ge 0 ] || return 1
+	echo 'label: gpt'
+	echo 'unit: sectors'
+	start=$align
+	for p in 1 2 3 4; do
+		[ "${types[$p]}" ] || continue
+		if [ "${weights[$p]}" ]; then
+			n=$((free * weights[p] / weight))
+			free=$((free-n)); weight=$((weight-weights[p]))
+		else
+			n=${sizes[$p]}
+		fi
+		[ "$n" -gt 0 ] || return 1
+		count=$((n*align))
+		echo "start=$start, size=$count, type=${types[$p]}"
+		start=$((start+count))
+	done
+	[ "$start" -gt "$align" ]
+}
+
+# Validate before touching the target disk.
+if [ "$PARTTABLE" = gpt ]; then
+	[ -z "$DDLIST" ] || die "raw -dd writes are incompatible with GPT"
+	tool blockdev || die "GPT requires blockdev"
+	SFVER=$(LC_ALL=C sfdisk -v | awk '{print $4}')
+	[ "$(version "$SFVER")" -ge "$(version 2.26)" ] || die "GPT requires sfdisk >= 2.26"
+	GPT_TABLE=$(gpt_table) || die "invalid GPT layout or insufficient disk space"
+else
+	for P in 1 2 3 4; do
+		[ "$(getparam "$P" FORMAT)" != esp ] || die "ESP requires GPT"
+		[[ $(getparam "$P" SIZE) =~ ^[0-9]+$ ]] || die "absolute sizes require GPT"
+	done
+fi
+if $EFI_CONFIG; then
+	[ "$PARTTABLE" = gpt ] && [ "$(getparam 1 FORMAT)" = esp ] || die "-E requires GPT and ESP on partition 1"
+	[[ $(getparam 2 FORMAT) = ext* ]] || die "-E requires Linux rootfs on partition 2"
+	tool blkid || die "-E requires blkid"
+fi
+if $DRYRUN && [ "$PARTTABLE" = gpt ]; then
+	printf '%s\n' "$GPT_TABLE"
+	exit 0
+fi
 
 # make sure we are not mounted anywhere else
 umount ${DEV}*
@@ -1085,14 +1187,14 @@ ls -l /media/P[1-4]
 
 $DEBUG && echo "-- total size $TOTALSIZE --" >&2
 
-if ! [ "$NOFORMAT" ]
+if ! [ "$NOFORMAT" ] && ! [ "$NOPARTITION" ]
 then
 
 $DEBUG && echo "-- clear boot record --" >&2
 if ! $DRYRUN
 then
-	dd if=/dev/zero of=$DEV bs=1024 count=1024	# clear boot records
-	dd if=/dev/urandom bs=1 count=4 seek=440 of=$DEV	# write a fresh random unique disk identifier (MBR)
+	dd if=/dev/zero of=$DEV bs=1024 count=1024 || exit 1	# clear boot records
+	[ "$PARTTABLE" = gpt ] || dd if=/dev/urandom bs=1 count=4 seek=440 of=$DEV	# write a fresh random unique disk identifier (MBR)
 fi
 
 ## the following code is roughly
@@ -1200,7 +1302,11 @@ TOTALSIZE=$TS	# restore for next call
 }
 
 ### handle NOPARTITIONS
-if $DRYRUN
+if [ "$PARTTABLE" = gpt ]; then
+	printf '%s\n' "$GPT_TABLE" | sfdisk --force "$DEV" || exit 1
+	partprobe "$DEV" || exit 1
+	sleep 2
+elif $DRYRUN
 then
 	sfdisk_table >&2
 else
@@ -1246,13 +1352,16 @@ do # format and mount partitions
 		none )
 			: skip
 			;;
-		fat* )
+		esp | fat* )
 			if ! [ "$NOFORMAT" ]
 			then
 				echo making $(getparam $P FORMAT) partition $PNAME on ${DEVP}${P}
 				case "$(getparam $P FORMAT)" in
 					fat16 )
 						mkfs.vfat -F 16 -n "$PNAME" ${DEVP}${P} && fsck.vfat -a -y ${DEVP}${P}
+						;;
+					esp )
+						mkfs.vfat -F 32 -n "$PNAME" "${DEVP}${P}" && fsck.vfat -a -y "${DEVP}${P}" || exit 1
 						;;
 					fat | fat32 )
 						mkfs.vfat -F 32 -n "$PNAME" ${DEVP}${P} && fsck.vfat -a -y ${DEVP}${P}
@@ -1497,7 +1606,7 @@ do
 				# if not, use as qualified file name
 				case "$DIRFILE" in
 					*/ )	! $DRYRUN && mkdir -p "/media/P${P}/$DIRFILE" && fetch "$FILE" "/media/P${P}/$DIRFILE$(basename "$FILE")" && break;; # load single file
-					* )	! $DRYRUN && mkdir -p "$(dirname "$/media/P${P}/DIRFILE")" && fetch "$FILE" "/media/P${P}/$DIRFILE" && break;; # load plain file (with rename)
+					* )	! $DRYRUN && mkdir -p "$(dirname "/media/P${P}/$DIRFILE")" && fetch "$FILE" "/media/P${P}/$DIRFILE" && break;; # load plain file (with rename)
 				esac
 			;;
 		esac
@@ -1519,6 +1628,38 @@ fi
 ls -l /media/P[1-4]
 
 done	# loop over partitions
+
+# Finalize after the rootfs and all configuration archives are installed.
+if $EFI_CONFIG && ! $DRYRUN; then
+	ESP=/media/P1
+	ROOT=/media/P2
+	[ -s "$ESP/EFI/BOOT/BOOTIA32.EFI" ] && [ -s "$ESP/EFI/BOOT/BOOTX64.EFI" ] || die "EFI archive must contain both fallback loaders"
+	[ -s "$ESP/vmlinuz" ] || die "missing EFI kernel"
+	ROOTID=$(blkid -s PARTUUID -o value "${DEVP}2") || die "cannot read root PARTUUID"
+	BOOTID=$(blkid -s UUID -o value "${DEVP}1") || die "cannot read ESP UUID"
+	[[ $ROOTID =~ ^[0-9a-fA-F-]+$ && $BOOTID =~ ^[0-9a-fA-F-]+$ ]] || die "invalid partition identifiers"
+	mkdir -p "$ESP/efi/debian" "$ESP/boot/grub" || exit 1
+	cat > "$ESP/efi/debian/grub.cfg" <<EOF
+search --no-floppy --fs-uuid --set=root $BOOTID
+set default=0
+set timeout=3
+menuentry 'LetuxOS' {
+    linux /vmlinuz root=PARTUUID=$ROOTID rw rootwait
+}
+menuentry 'LetuxOS (safe graphics)' {
+    linux /vmlinuz root=PARTUUID=$ROOTID rw rootwait nomodeset
+}
+EOF
+	[ $? = 0 ] || exit 1
+	cp "$ESP/efi/debian/grub.cfg" "$ESP/boot/grub/grub.cfg" || exit 1
+	[ -d "$ROOT/etc" ] || die "missing rootfs /etc"
+	# Preserve unrelated fstab entries; replace only root and ESP mounts.
+	[ -e "$ROOT/etc/fstab" ] || touch "$ROOT/etc/fstab" || exit 1
+	awk '/^[[:space:]]*#/ || NF < 2 || ($2 != "/" && $2 != "/boot/efi")' "$ROOT/etc/fstab" > "$ROOT/etc/fstab.makesd" || exit 1
+	printf 'PARTUUID=%s / %s defaults 0 1\nUUID=%s /boot/efi vfat defaults 0 2\n' "$ROOTID" "$(getparam 2 FORMAT | sed s/ext4-32/ext4/)" "$BOOTID" >> "$ROOT/etc/fstab.makesd" || exit 1
+	mkdir -p "$ROOT/boot/efi" || exit 1
+	mv "$ROOT/etc/fstab.makesd" "$ROOT/etc/fstab" || exit 1
+fi
 
 $DEBUG && echo "-- sync --" >&2
 
