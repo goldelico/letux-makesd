@@ -658,7 +658,10 @@ function process()
 				;;
 			-g )
 				shift
-				case "$1" in mbr|gpt) PARTTABLE="$1";; *) die "unknown partition table: $1";; esac
+				case "$1" in
+					mbr|gpt) PARTTABLE="$1";;
+					 *) die "unknown partition table: $1";;
+				esac
 				;;
 			-E ) EFI_CONFIG=true;;
 			-s ) # define relative size (typically in %)
@@ -1054,7 +1057,7 @@ function image_finish()
 
 for TOOL in sfdisk fdisk partprobe dd mkfs.vfat mke2fs fsck.vfat fsck.ext3 fsck wget bzip2 tar
 do
-	[ $(which $TOOL) ] || { echo "please install '$TOOL' (apt-get install util-linux)" >&2; exit 1; }
+	[ $(which $TOOL) ] || die "please install '$TOOL' (apt-get install util-linux)"
 done
 
 setparam 2 KERNEL 1234
@@ -1311,7 +1314,7 @@ function sfdisk_table()
 TS=$TOTALSIZE	# save for next call
 SIZE=$(disk_size "$DEV")
 $DEBUG && echo "-- DISK SIZE: $SIZE bytes --" >&2
-[ "$SIZE" ] || { echo "error: can't determine size of disk $DEV" >&2; exit 1; }
+[ "$SIZE" ] || die "error: can't determine size of disk $DEV"
 TOTALSECTORS=$(expr "$SIZE" / 512)
 $DEBUG && echo "-- TOTAL SECTORS: $TOTALSECTORS --" >&2
 SECTORS=63
@@ -1599,13 +1602,13 @@ then # a rootfs must be installed first so that we can overwrite by a kernel
 	echo "-- fetch rootfs "$ROOTFS" to /media/P${P} --" >&2
 	ls -l /media/P${P}
 	# run in a subshell so that we can really redirect ouput
-	exists "$ROOTFS" || { echo "!! could not find $ROOTFS" >&2; exit 1; }
+	exists "$ROOTFS" || die "!! could not find $ROOTFS"
 	case "$ROOTFS" in
 	*.tgz | *.tar.gz ) ! $DRYRUN && fetch "$ROOTFS" - | ( cd "/media/P${P}" && tar xvzf - --numeric-owner ) || { $DRYRUN || [ -z "$IMAGE_LOOP" ] || exit 1; }; ;;
 	*.tbz | *.tar.bz2 ) ! $DRYRUN && fetch "$ROOTFS" - | ( cd "/media/P${P}" && tar xvjf - --numeric-owner ) || { $DRYRUN || [ -z "$IMAGE_LOOP" ] || exit 1; }; ;;
 	*.txz | *.tar.xz ) ! $DRYRUN && fetch "$ROOTFS" - | ( cd "/media/P${P}" && tar xvJf - --numeric-owner ) || { $DRYRUN || [ -z "$IMAGE_LOOP" ] || exit 1; }; ;;
-	*.img.zip | *.zip ) echo "-- don't know how to unpack $ROOTFS --" >&2; exit 1 ;;
-	* )	echo "-- don't know how to unpack $ROOTFS --" >&2; exit 1 ;;
+	*.img.zip | *.zip ) die "-- don't know how to unpack $ROOTFS --";;
+	* )	die "-- don't know how to unpack $ROOTFS --";;
 	esac
 	DEBIAN=$(cat /media/P${P}/etc/debian_version 2>/dev/null)
 	case "$DEBIAN" in
@@ -1678,7 +1681,7 @@ then
 	echo "-- fetch kernel $KERNEL to $KERNELDIR --" >&2
 	mkdir -p "$KERNELDIR"
 	KDEST="$KERNELDIR/$(basename "$KERNEL")"
-	exists "$KERNEL" || { echo "could not find $KERNEL" >&2; exit 1; }
+	exists "$KERNEL" || die "could not find $KERNEL"
 	! $DRYRUN && fetch "$KERNEL" "$KDEST" || { $DRYRUN || [ -z "$IMAGE_LOOP" ] || exit 1; }
 	BOOTARGS="$(dirname "$KERNEL")/bootargs.scr"
 	! $DRYRUN && exists "$BOOTARGS" && fetch "$BOOTARGS" "$KERNELDIR/bootargs.scr"
@@ -1693,7 +1696,7 @@ if [ "$DT" != none ]
 then
 	echo "-- fetch device trees $DT to $DTDIR --" >&2
 	mkdir -p "$DTDIR"
-	exists "$DT" || { echo "could not find $DT" >&2; exit 1; }
+	exists "$DT" || echo "could not find $DT"
 	! $DRYRUN && fetch "$DT" - | ( cd "$DTDIR" && tar xvjf - --no-same-owner) || { $DRYRUN || [ -z "$IMAGE_LOOP" ] || exit 1; }
 fi
 
@@ -1701,7 +1704,7 @@ MODULES=$(getparam "$P" MODULES)
 if [ "$MODULES" != none ]
 then
 	echo "-- fetch modules $MODULES to /media/P${P} --" >&2
-	exists "$MODULES" || { echo "could not find $MODULES" >&2; exit 1; }
+	exists "$MODULES" || die "could not find $MODULES"
 	! $DRYRUN && fetch "$MODULES" - | (cd "/media/P${P}/" && tar xvzf - --numeric-owner --keep-directory-symlink) || { $DRYRUN || [ -z "$IMAGE_LOOP" ] || exit 1; }
 
 # this is a hack because the modules tar may have wrong user permissions for ./ and ./usr etc...
@@ -1723,7 +1726,7 @@ CONFIG=$(getparam "$P" CONFIG)
 if [ "$CONFIG" != none ]
 then
 	$DEBUG && echo "-- fetch config patches $CONFIG to /media/P${P} --" >&2
-	exists "$CONFIG" || { echo "could not find $CONFIG" >&2; exit 1; }
+	exists "$CONFIG" || die "could not find $CONFIG"
 	! $DRYRUN && fetch "$CONFIG" - | (cd "/media/P${P}/" && tar xvzf - --numeric-owner) || { $DRYRUN || [ -z "$IMAGE_LOOP" ] || exit 1; }
 fi
 
@@ -1747,7 +1750,7 @@ do
 			*.tgz ) ! $DRYRUN && fetch "$FILE" - | (mkdir -p "/media/P${P}/$DIRFILE" && cd "/media/P${P}/$DIRFILE" && tar xvzf - --numeric-owner) && { XOK=true; break; };;	# try to unpack into directory
 			*.tbz ) ! $DRYRUN && fetch "$FILE" - | (mkdir -p "/media/P${P}/$DIRFILE" && cd "/media/P${P}/$DIRFILE" && tar xvjf - --numeric-owner) && { XOK=true; break; };;	# try to unpack into directory
 			*.txz ) ! $DRYRUN && fetch "$FILE" - | (mkdir -p "/media/P${P}/$DIRFILE" && cd "/media/P${P}/$DIRFILE" && tar xvJf - --numeric-owner) && { XOK=true; break; };;	# try to unpack into directory
-			*.img.zip | *.zip ) echo "-- don't know how to unpack $FILE --" >&2; exit 1 ;;
+			*.img.zip | *.zip ) die "-- don't know how to unpack $FILE --";;
 			* )
 				# if DIRFILE ends in / use basename of url
 				# if not, use as qualified file name
