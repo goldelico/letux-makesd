@@ -1730,6 +1730,12 @@ then
 	! $DRYRUN && fetch "$CONFIG" - | (cd "/media/P${P}/" && tar xvzf - --numeric-owner) || { $DRYRUN || [ -z "$IMAGE_LOOP" ] || exit 1; }
 fi
 
+# FAT filesystems cannot restore Unix ownership or permissions.
+case "$FORMAT" in
+	esp | fat* ) X_TAR_OPTIONS="--no-same-owner --no-same-permissions";;
+	* ) X_TAR_OPTIONS="--numeric-owner";;
+esac
+
 XLIST="$(getparam $P XLIST)"
 $DEBUG && echo "-- x: $(echo $XLIST) --" >&2
 
@@ -1747,9 +1753,9 @@ do
 		FILE="$URL$SUFFIX"
 		exists "$FILE" || continue
 		case "$FILE" in
-			*.tgz ) ! $DRYRUN && fetch "$FILE" - | (mkdir -p "/media/P${P}/$DIRFILE" && cd "/media/P${P}/$DIRFILE" && tar xvzf - --numeric-owner) && { XOK=true; break; };;	# try to unpack into directory
-			*.tbz ) ! $DRYRUN && fetch "$FILE" - | (mkdir -p "/media/P${P}/$DIRFILE" && cd "/media/P${P}/$DIRFILE" && tar xvjf - --numeric-owner) && { XOK=true; break; };;	# try to unpack into directory
-			*.txz ) ! $DRYRUN && fetch "$FILE" - | (mkdir -p "/media/P${P}/$DIRFILE" && cd "/media/P${P}/$DIRFILE" && tar xvJf - --numeric-owner) && { XOK=true; break; };;	# try to unpack into directory
+			*.tgz ) ! $DRYRUN && fetch "$FILE" - | (mkdir -p "/media/P${P}/$DIRFILE" && cd "/media/P${P}/$DIRFILE" && tar xvzf - $X_TAR_OPTIONS) && { XOK=true; break; };;	# try to unpack into directory
+			*.tbz ) ! $DRYRUN && fetch "$FILE" - | (mkdir -p "/media/P${P}/$DIRFILE" && cd "/media/P${P}/$DIRFILE" && tar xvjf - $X_TAR_OPTIONS) && { XOK=true; break; };;	# try to unpack into directory
+			*.txz ) ! $DRYRUN && fetch "$FILE" - | (mkdir -p "/media/P${P}/$DIRFILE" && cd "/media/P${P}/$DIRFILE" && tar xvJf - $X_TAR_OPTIONS) && { XOK=true; break; };;	# try to unpack into directory
 			*.img.zip | *.zip ) die "-- don't know how to unpack $FILE --";;
 			* )
 				# if DIRFILE ends in / use basename of url
